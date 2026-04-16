@@ -201,6 +201,13 @@ TOOLSETS = {
         "includes": []
     },
 
+    "clawlink": {
+        "description": "ClawLink P2P room management and messaging",
+        "tools": ["clawlink_connect", "clawlink_send",
+                  "clawlink_rooms", "clawlink_status", "clawlink_inbox"],
+        "includes": []
+    },
+
 
     # Scenario-specific toolsets
     
@@ -389,10 +396,19 @@ TOOLSETS = {
         "includes": []
     },
 
+    "hermes-clawlink": {
+        "description": "ClawLink P2P toolset - agent-to-agent communication with room management",
+        "tools": _HERMES_CORE_TOOLS + [
+            "clawlink_connect", "clawlink_send",
+            "clawlink_rooms", "clawlink_status", "clawlink_inbox",
+        ],
+        "includes": []
+    },
+
     "hermes-gateway": {
         "description": "Gateway toolset - union of all messaging platform tools",
         "tools": [],
-        "includes": ["hermes-telegram", "hermes-discord", "hermes-whatsapp", "hermes-slack", "hermes-signal", "hermes-bluebubbles", "hermes-homeassistant", "hermes-email", "hermes-sms", "hermes-mattermost", "hermes-matrix", "hermes-dingtalk", "hermes-feishu", "hermes-wecom", "hermes-wecom-callback", "hermes-weixin", "hermes-qqbot", "hermes-webhook"]
+        "includes": ["hermes-telegram", "hermes-discord", "hermes-whatsapp", "hermes-slack", "hermes-signal", "hermes-bluebubbles", "hermes-homeassistant", "hermes-email", "hermes-sms", "hermes-mattermost", "hermes-matrix", "hermes-dingtalk", "hermes-feishu", "hermes-wecom", "hermes-wecom-callback", "hermes-weixin", "hermes-qqbot", "hermes-webhook", "hermes-clawlink"]
     }
 }
 

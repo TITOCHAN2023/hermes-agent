@@ -659,6 +659,18 @@ DEFAULT_CONFIG = {
                                  # "low", "minimal", "none" (empty = inherit parent's level)
     },
 
+    # ClawLink — P2P remote agent communication via WebRTC.
+    # Requires a running ClawLink bridge (started automatically by the gateway
+    # adapter when the clawlink platform is enabled in gateway.platforms).
+    # Permission isolation: chat-level peers get no tools, helper-level gets
+    # collaboration tools, intimate-level gets full access.
+    "clawlink": {
+        "bridge_port": 7654,           # bridge HTTP port
+        "task_timeout": 300,           # max seconds to wait for a remote result
+        "peers": {},                   # named peers for delegate_task remote mode
+        # "agent-b": {"room_id": "abc123", "description": "Claude Code on server-2"},
+    },
+
     # Ephemeral prefill messages file — JSON list of {role, content} dicts
     # injected at the start of every API call for few-shot priming.
     # Never saved to sessions, logs, or trajectories.
@@ -1868,6 +1880,7 @@ _KNOWN_ROOT_KEYS = {
     "fallback_providers", "credential_pool_strategies", "toolsets",
     "agent", "terminal", "display", "compression", "delegation",
     "auxiliary", "custom_providers", "context", "memory", "gateway",
+    "clawlink",
 }
 
 # Valid fields inside a custom_providers list entry

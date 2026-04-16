@@ -1977,6 +1977,30 @@ class GatewayRunner:
         except Exception as e:
             logger.warning("Channel directory build failed: %s", e)
         
+        # Start ClawLink companion service (P2P agent communication)
+        self._clawlink_service = None
+        try:
+            from hermes_cli.config import load_config as _load_cfg
+            _full_cfg = _load_cfg()
+            _clawlink_cfg = _full_cfg.get("clawlink", {})
+            # Start if any peers are configured or gateway has clawlink platform enabled
+            _clawlink_platforms = self.config.platforms or {}
+            _clawlink_enabled = (
+                _clawlink_cfg.get("peers")
+                or any(p.value == "clawlink" for p in _clawlink_platforms
+                       if hasattr(p, 'value'))
+            )
+            if _clawlink_enabled:
+                from gateway.platforms.clawlink import ClawLinkService, check_clawlink_requirements
+                if check_clawlink_requirements():
+                    self._clawlink_service = ClawLinkService(
+                        str(_hermes_home), _full_cfg)
+                    await self._clawlink_service.start()
+                else:
+                    logger.info("ClawLink: claw-link not installed, skipping")
+        except Exception as e:
+            logger.debug("ClawLink service init: %s", e)
+
         # Check if we're restarting after a /update command. If the update is
         # still running, keep watching so we notify once it actually finishes.
         notified = await self._send_update_notification()
@@ -2326,6 +2350,13 @@ class GatewayRunner:
                     logger.info("✓ %s disconnected", platform.value)
                 except Exception as e:
                     logger.error("✗ %s disconnect error: %s", platform.value, e)
+
+            # Stop ClawLink companion service
+            if getattr(self, '_clawlink_service', None):
+                try:
+                    await self._clawlink_service.stop()
+                except Exception as e:
+                    logger.debug("ClawLink service stop error: %s", e)
 
             for _task in list(self._background_tasks):
                 if _task is self._stop_task:

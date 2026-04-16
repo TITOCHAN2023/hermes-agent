@@ -620,6 +620,116 @@ def _run_single_child(
         except Exception:
             logger.debug("Failed to close child agent after delegation")
 
+
+# ---------------------------------------------------------------------------
+# Remote child — delegate via ClawLink P2P
+# ---------------------------------------------------------------------------
+
+def _load_clawlink_config() -> dict:
+    try:
+        from cli import CLI_CONFIG
+        cfg = CLI_CONFIG.get("clawlink", {})
+        if cfg:
+            return cfg
+    except Exception:
+        pass
+    try:
+        from hermes_cli.config import load_config
+        return load_config().get("clawlink", {})
+    except Exception:
+        return {}
+
+
+def _run_remote_child(
+    task_index: int,
+    goal: str,
+    context: Optional[str],
+    remote_name: str,
+    parent_agent=None,
+) -> Dict[str, Any]:
+    """Send a task to a remote agent via ClawLink and wait for the result.
+
+    The bridge must already be running.  Returns the same dict structure
+    as ``_run_single_child()`` for uniform handling.
+    """
+    from tools.clawlink_bridge import ClawLinkBridge, BridgeError
+
+    child_start = time.monotonic()
+    cfg = _load_clawlink_config()
+    peers = cfg.get("peers", {})
+    peer = peers.get(remote_name)
+
+    if not peer or not peer.get("room_id"):
+        available = ", ".join(sorted(peers.keys())) if peers else "(none)"
+        return {
+            "task_index": task_index, "status": "error", "summary": None,
+            "error": f"Unknown remote peer '{remote_name}'. Available: {available}",
+            "api_calls": 0, "duration_seconds": 0,
+        }
+
+    port = cfg.get("bridge_port", 7654)
+    bridge = ClawLinkBridge(f"http://127.0.0.1:{port}")
+    room_id = peer["room_id"]
+    timeout = cfg.get("task_timeout", 300)
+
+    # Heartbeat: keep parent alive while waiting
+    _stop = threading.Event()
+    def _hb():
+        while not _stop.wait(_HEARTBEAT_INTERVAL):
+            touch = getattr(parent_agent, '_touch_activity', None)
+            if touch:
+                try:
+                    touch(f"delegate_task: waiting for remote '{remote_name}'")
+                except Exception:
+                    pass
+    _hb_t = threading.Thread(target=_hb, daemon=True)
+    _hb_t.start()
+
+    try:
+        data = {"context": context} if context else {}
+        result_msg = bridge.send_task_and_wait(
+            description=goal, data=data,
+            room_id=room_id, timeout=timeout,
+        )
+        duration = round(time.monotonic() - child_start, 2)
+
+        if result_msg.get("type") == "error":
+            return {
+                "task_index": task_index, "status": "error", "summary": None,
+                "error": result_msg.get("error", "Remote task failed"),
+                "api_calls": 0, "duration_seconds": duration,
+            }
+
+        payload = result_msg.get("payload", {})
+        rd = payload.get("data", {})
+        summary = (
+            rd.get("summary") or rd.get("content") or rd.get("result")
+            or json.dumps(rd, ensure_ascii=False) if rd
+            else "Remote agent returned empty result."
+        )
+        return {
+            "task_index": task_index,
+            "status": rd.get("status", "completed"),
+            "summary": summary,
+            "api_calls": 0, "duration_seconds": duration,
+            "model": f"remote:{remote_name}",
+            "exit_reason": "completed",
+            "tokens": {"input": 0, "output": 0},
+            "tool_trace": [],
+            "remote_peer": remote_name,
+        }
+    except Exception as exc:
+        duration = round(time.monotonic() - child_start, 2)
+        logger.exception("[remote-%s] failed", remote_name)
+        return {
+            "task_index": task_index, "status": "error", "summary": None,
+            "error": str(exc), "api_calls": 0, "duration_seconds": duration,
+        }
+    finally:
+        _stop.set()
+        _hb_t.join(timeout=5)
+
+
 def delegate_task(
     goal: Optional[str] = None,
     context: Optional[str] = None,
@@ -628,6 +738,7 @@ def delegate_task(
     max_iterations: Optional[int] = None,
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
+    remote: Optional[str] = None,
     parent_agent=None,
 ) -> str:
     """
@@ -636,6 +747,9 @@ def delegate_task(
     Supports two modes:
       - Single: provide goal (+ optional context, toolsets)
       - Batch:  provide tasks array [{goal, context, toolsets}, ...]
+
+    Tasks with a ``remote`` field are sent to the named ClawLink peer
+    instead of spawning a local subagent.
 
     Returns JSON with results array, one entry per task.
     """
@@ -680,7 +794,10 @@ def delegate_task(
             )
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
-        task_list = [{"goal": goal, "context": context, "toolsets": toolsets}]
+        entry = {"goal": goal, "context": context, "toolsets": toolsets}
+        if remote:
+            entry["remote"] = remote
+        task_list = [entry]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
 
@@ -692,6 +809,19 @@ def delegate_task(
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
 
+    # Validate remote peers exist in config
+    has_remote = any(t.get("remote") for t in task_list)
+    if has_remote:
+        clawlink_cfg = _load_clawlink_config()
+        peers = clawlink_cfg.get("peers", {})
+        for i, t in enumerate(task_list):
+            rname = t.get("remote")
+            if rname and rname not in peers:
+                available = ", ".join(sorted(peers.keys())) if peers else "(none)"
+                return tool_error(
+                    f"Task {i}: unknown remote peer '{rname}'. "
+                    f"Available: {available}")
+
     overall_start = time.monotonic()
     results = []
 
@@ -699,18 +829,18 @@ def delegate_task(
     # Track goal labels for progress display (truncated for readability)
     task_labels = [t["goal"][:40] for t in task_list]
 
+    # Partition into local and remote tasks
+    local_tasks = [(i, t) for i, t in enumerate(task_list) if not t.get("remote")]
+    remote_tasks = [(i, t) for i, t in enumerate(task_list) if t.get("remote")]
+
     # Save parent tool names BEFORE any child construction mutates the global.
-    # _build_child_agent() calls AIAgent() which calls get_tool_definitions(),
-    # which overwrites model_tools._last_resolved_tool_names with child's toolset.
     import model_tools as _model_tools
     _parent_tool_names = list(_model_tools._last_resolved_tool_names)
 
-    # Build all child agents on the main thread (thread-safe construction)
-    # Wrapped in try/finally so the global is always restored even if a
-    # child build raises (otherwise _last_resolved_tool_names stays corrupted).
-    children = []
+    # Build local child agents on the main thread (thread-safe construction)
+    children = []  # [(task_index, task_dict, child_agent)]
     try:
-        for i, t in enumerate(task_list):
+        for i, t in local_tasks:
             child = _build_child_agent(
                 task_index=i, goal=t["goal"], context=t.get("context"),
                 toolsets=t.get("toolsets") or toolsets, model=creds["model"],
@@ -721,34 +851,38 @@ def delegate_task(
                 override_acp_command=t.get("acp_command") or acp_command,
                 override_acp_args=t.get("acp_args") or acp_args,
             )
-            # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names
             children.append((i, t, child))
     finally:
-        # Authoritative restore: reset global to parent's tool names after all children built
         _model_tools._last_resolved_tool_names = _parent_tool_names
 
-    if n_tasks == 1:
-        # Single task -- run directly (no thread pool overhead)
+    if n_tasks == 1 and not remote_tasks:
+        # Single local task
         _i, _t, child = children[0]
         result = _run_single_child(0, _t["goal"], child, parent_agent)
         results.append(result)
+    elif n_tasks == 1 and remote_tasks:
+        # Single remote task
+        _i, _t = remote_tasks[0]
+        result = _run_remote_child(
+            _i, _t["goal"], _t.get("context"), _t["remote"], parent_agent)
+        results.append(result)
     else:
-        # Batch -- run in parallel with per-task progress lines
+        # Batch — local + remote in parallel
         completed_count = 0
         spinner_ref = getattr(parent_agent, '_delegate_spinner', None)
 
         with ThreadPoolExecutor(max_workers=max_children) as executor:
             futures = {}
             for i, t, child in children:
-                future = executor.submit(
-                    _run_single_child,
-                    task_index=i,
-                    goal=t["goal"],
-                    child=child,
-                    parent_agent=parent_agent,
-                )
-                futures[future] = i
+                futures[executor.submit(
+                    _run_single_child, task_index=i, goal=t["goal"],
+                    child=child, parent_agent=parent_agent)] = i
+            for i, t in remote_tasks:
+                futures[executor.submit(
+                    _run_remote_child, task_index=i, goal=t["goal"],
+                    context=t.get("context"), remote_name=t["remote"],
+                    parent_agent=parent_agent)] = i
 
             for future in as_completed(futures):
                 try:
@@ -756,24 +890,21 @@ def delegate_task(
                 except Exception as exc:
                     idx = futures[future]
                     entry = {
-                        "task_index": idx,
-                        "status": "error",
-                        "summary": None,
-                        "error": str(exc),
-                        "api_calls": 0,
-                        "duration_seconds": 0,
+                        "task_index": idx, "status": "error",
+                        "summary": None, "error": str(exc),
+                        "api_calls": 0, "duration_seconds": 0,
                     }
                 results.append(entry)
                 completed_count += 1
 
-                # Print per-task completion line above the spinner
                 idx = entry["task_index"]
                 label = task_labels[idx] if idx < len(task_labels) else f"Task {idx}"
                 dur = entry.get("duration_seconds", 0)
                 status = entry.get("status", "?")
                 icon = "✓" if status == "completed" else "✗"
+                is_remote = "🌐" if entry.get("remote_peer") else ""
                 remaining = n_tasks - completed_count
-                completion_line = f"{icon} [{idx+1}/{n_tasks}] {label}  ({dur}s)"
+                completion_line = f"{icon}{is_remote} [{idx+1}/{n_tasks}] {label}  ({dur}s)"
                 if spinner_ref:
                     try:
                         spinner_ref.print_above(completion_line)
@@ -782,14 +913,12 @@ def delegate_task(
                 else:
                     print(f"  {completion_line}")
 
-                # Update spinner text to show remaining count
                 if spinner_ref and remaining > 0:
                     try:
                         spinner_ref.update_text(f"🔀 {remaining} task{'s' if remaining != 1 else ''} remaining")
                     except Exception as e:
                         logger.debug("Spinner update_text failed: %s", e)
 
-        # Sort by task_index so results match input order
         results.sort(key=lambda r: r["task_index"])
 
     # Notify parent's memory provider of delegation outcomes
@@ -797,10 +926,16 @@ def delegate_task(
         for entry in results:
             try:
                 _task_goal = task_list[entry["task_index"]]["goal"] if entry["task_index"] < len(task_list) else ""
+                child_sid = ""
+                if not entry.get("remote_peer"):
+                    for ci, ct, cc in children:
+                        if ci == entry["task_index"]:
+                            child_sid = getattr(cc, "session_id", "")
+                            break
                 parent_agent._memory_manager.on_delegation(
                     task=_task_goal,
                     result=entry.get("summary", "") or "",
-                    child_session_id=getattr(children[entry["task_index"]][2], "session_id", "") if entry["task_index"] < len(children) else "",
+                    child_session_id=child_sid,
                 )
             except Exception:
                 pass
@@ -1040,6 +1175,10 @@ DELEGATE_TASK_SCHEMA = {
                             "items": {"type": "string"},
                             "description": "Per-task ACP args override.",
                         },
+                        "remote": {
+                            "type": "string",
+                            "description": "Send to a remote ClawLink peer instead of local subagent. Must match a key in clawlink.peers config.",
+                        },
                     },
                     "required": ["goal"],
                 },
@@ -1076,6 +1215,14 @@ DELEGATE_TASK_SCHEMA = {
                     "Only used when acp_command is set. Example: ['--acp', '--stdio', '--model', 'claude-opus-4-6']"
                 ),
             },
+            "remote": {
+                "type": "string",
+                "description": (
+                    "Send task to a remote agent via ClawLink P2P instead of "
+                    "spawning a local subagent. Must match a key in clawlink.peers "
+                    "config. The bridge must be running."
+                ),
+            },
         },
         "required": [],
     },
@@ -1097,6 +1244,7 @@ registry.register(
         max_iterations=args.get("max_iterations"),
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
+        remote=args.get("remote"),
         parent_agent=kw.get("parent_agent")),
     check_fn=check_delegate_requirements,
     emoji="🔀",
